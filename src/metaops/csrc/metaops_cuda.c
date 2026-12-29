@@ -1376,6 +1376,11 @@ METAOPS_API(cudaError_t, cudaLaunchKernelExC, 2,
     return 0;
 }
 
+METAOPS_API(cudaError_t, cudaLaunchCooperativeKernel, 2,
+    (const void *func, dim3 gridDim, dim3 blockDim, void **args, size_t sharedMem, cudaStream_t stream), (func, gridDim, blockDim, args, sharedMem, stream)) {
+    return metaops_impl_cudaLaunchKernel(func, gridDim, blockDim, args, sharedMem, stream);
+}
+
 /* CUDA 13 host stubs resolve a kernel handle before issuing a launch. This is
  * one application launch, so forward through the one public logging boundary. */
 cudaError_t __cudaGetKernel(void **kernel, const void *func) {
@@ -1529,6 +1534,17 @@ METAOPS_API(CUresult, cuGetErrorString, 1,
 METAOPS_API(CUresult, cuGetErrorName, 1,
     (CUresult error, const char **pStr), (error, pStr)) { if (pStr) *pStr = (error == 0 ? "CUDA_SUCCESS" : "CUDA_ERROR"); return 0; }
 
+/* Contiguous driver copies share the runtime simulator's data and accounting
+ * semantics. The shim completes the modeled copy before returning. */
+METAOPS_API(CUresult, cuMemcpyAsync, 1,
+    (CUdeviceptr dst, CUdeviceptr src, size_t bytes, void *stream),
+    (dst, src, bytes, stream)) {
+    (void)stream;
+    record_api_call("cuMemcpyAsync");
+    if (bytes && (!dst || !src)) return 1;
+    smart_memcpy((void *)(uintptr_t)dst, (const void *)(uintptr_t)src, bytes, 4);
+    return 0;
+}
 METAOPS_API(CUresult, cuMemAlloc_v2, 1,
     (CUdeviceptr *dptr, size_t bytesize), (dptr, bytesize)) {
     void *p = vmem_alloc(bytesize, 0);
@@ -1539,6 +1555,99 @@ METAOPS_API(CUresult, cuMemFree_v2, 1,
     (CUdeviceptr dptr), (dptr)) { vmem_free((void *)(uintptr_t)dptr); return 0; }
 METAOPS_API(CUresult, cuMemGetInfo_v2, 1,
     (size_t *free_m, size_t *total_m), (free_m, total_m)) { return metaops_impl_cudaMemGetInfo(free_m, total_m); }
+
+/* CUDA Driver API stream, context stack, host alloc, and 2D/batched copy
+ * helpers used by native host-device KV swap executors. */
+typedef struct MetaOpsCudaMemcpy2D {
+    size_t srcXInBytes;
+    size_t srcY;
+    unsigned int srcMemoryType;
+    const void *srcHost;
+    CUdeviceptr srcDevice;
+    void *srcArray;
+    size_t srcPitch;
+    size_t dstXInBytes;
+    size_t dstY;
+    unsigned int dstMemoryType;
+    void *dstHost;
+    CUdeviceptr dstDevice;
+    void *dstArray;
+    size_t dstPitch;
+    size_t WidthInBytes;
+    size_t Height;
+} MetaOpsCudaMemcpy2D;
+
+METAOPS_API(CUresult, cuStreamCreate, 1,
+    (cudaStream_t *phStream, unsigned int Flags), (phStream, Flags)) {
+    record_api_call("cuStreamCreate");
+    (void)Flags;
+    if (!phStream) return 1;
+    return metaops_impl_cudaStreamCreate(phStream);
+}
+METAOPS_API(CUresult, cuStreamDestroy_v2, 1,
+    (cudaStream_t hStream), (hStream)) {
+    record_api_call("cuStreamDestroy_v2");
+    return metaops_impl_cudaStreamDestroy(hStream);
+}
+METAOPS_API(CUresult, cuCtxPushCurrent_v2, 1,
+    (CUcontext ctx), (ctx)) {
+    return metaops_impl_cuCtxSetCurrent(ctx);
+}
+METAOPS_API(CUresult, cuCtxPopCurrent_v2, 1,
+    (CUcontext *pctx), (pctx)) {
+    return metaops_impl_cuCtxGetCurrent(pctx);
+}
+METAOPS_API(CUresult, cuMemcpyHtoDAsync_v2, 1,
+    (CUdeviceptr dst, const void *src, size_t bytes, void *stream),
+    (dst, src, bytes, stream)) {
+    (void)stream;
+    record_api_call("cuMemcpyHtoDAsync_v2");
+    if (bytes && (!dst || !src)) return 1;
+    smart_memcpy((void *)(uintptr_t)dst, src, bytes, 1);
+    return 0;
+}
+METAOPS_API(CUresult, cuMemcpy2DAsync_v2, 1,
+    (const MetaOpsCudaMemcpy2D *pCopy, void *stream), (pCopy, stream)) {
+    (void)stream;
+    record_api_call("cuMemcpy2DAsync_v2");
+    if (!pCopy) return 1;
+    if (pCopy->WidthInBytes == 0 || pCopy->Height == 0) return 0;
+    const unsigned char *src_base = (pCopy->srcMemoryType == 1)
+        ? (const unsigned char *)pCopy->srcHost
+        : (const unsigned char *)(uintptr_t)pCopy->srcDevice;
+    unsigned char *dst_base = (pCopy->dstMemoryType == 1)
+        ? (unsigned char *)pCopy->dstHost
+        : (unsigned char *)(uintptr_t)pCopy->dstDevice;
+    if (!src_base || !dst_base) return 1;
+    for (size_t row = 0; row < pCopy->Height; ++row) {
+        const unsigned char *sp = src_base + (pCopy->srcY + row) * pCopy->srcPitch + pCopy->srcXInBytes;
+        unsigned char *dp = dst_base + (pCopy->dstY + row) * pCopy->dstPitch + pCopy->dstXInBytes;
+        smart_memcpy(dp, sp, pCopy->WidthInBytes, 4);
+    }
+    return 0;
+}
+METAOPS_API(CUresult, cuMemcpyBatchAsync_v2, 1,
+    (CUdeviceptr *dsts, CUdeviceptr *srcs, size_t *sizes, size_t count,
+     void *attrs, size_t *attrsIdxs, size_t numAttrs, void *stream),
+    (dsts, srcs, sizes, count, attrs, attrsIdxs, numAttrs, stream)) {
+    (void)attrs; (void)attrsIdxs; (void)numAttrs; (void)stream;
+    record_api_call("cuMemcpyBatchAsync_v2");
+    if (count && (!dsts || !srcs || !sizes)) return 1;
+    for (size_t i = 0; i < count; ++i) {
+        if (sizes[i] && (!dsts[i] || !srcs[i])) return 1;
+        smart_memcpy((void *)(uintptr_t)dsts[i], (const void *)(uintptr_t)srcs[i], sizes[i], 4);
+    }
+    return 0;
+}
+METAOPS_API(CUresult, cuMemHostAlloc, 1,
+    (void **pp, size_t bytesize, unsigned int Flags), (pp, bytesize, Flags)) {
+    return metaops_impl_cudaHostAlloc(pp, bytesize, Flags);
+}
+METAOPS_API(CUresult, cuMemFreeHost, 1,
+    (void *p), (p)) {
+    vmem_free(p);
+    return 0;
+}
 METAOPS_API(CUresult, cuMemAddressReserve, 1,
     (CUdeviceptr *ptr, size_t size, size_t align, CUdeviceptr addr, unsigned long long flags), (ptr, size, align, addr, flags)) {
     (void)align; (void)addr; (void)flags;
@@ -1754,8 +1863,18 @@ static void *lookup_driver_symbol(const char *sym) {
     if (strcmp(sym, "cuDevicePrimaryCtxGetState") == 0) return (void *)cuDevicePrimaryCtxGetState;
     if (strcmp(sym, "cuCtxGetCurrent") == 0) return (void *)cuCtxGetCurrent;
     if (strcmp(sym, "cuCtxSetCurrent") == 0) return (void *)cuCtxSetCurrent;
+    if ((strcmp(sym, "cuCtxPushCurrent") == 0 || strcmp(sym, "cuCtxPushCurrent_v2") == 0)) return (void *)cuCtxPushCurrent_v2;
+    if ((strcmp(sym, "cuCtxPopCurrent") == 0 || strcmp(sym, "cuCtxPopCurrent_v2") == 0)) return (void *)cuCtxPopCurrent_v2;
     if (strcmp(sym, "cuCtxGetDevice") == 0) return (void *)cuCtxGetDevice;
     if (strcmp(sym, "cuCtxSynchronize") == 0) return (void *)cuCtxSynchronize;
+    if (strcmp(sym, "cuStreamCreate") == 0) return (void *)cuStreamCreate;
+    if ((strcmp(sym, "cuStreamDestroy") == 0 || strcmp(sym, "cuStreamDestroy_v2") == 0)) return (void *)cuStreamDestroy_v2;
+    if (strcmp(sym, "cuMemcpyAsync") == 0) return (void *)cuMemcpyAsync;
+    if ((strcmp(sym, "cuMemcpyHtoDAsync") == 0 || strcmp(sym, "cuMemcpyHtoDAsync_v2") == 0)) return (void *)cuMemcpyHtoDAsync_v2;
+    if ((strcmp(sym, "cuMemcpy2DAsync") == 0 || strcmp(sym, "cuMemcpy2DAsync_v2") == 0)) return (void *)cuMemcpy2DAsync_v2;
+    if ((strcmp(sym, "cuMemcpyBatchAsync") == 0 || strcmp(sym, "cuMemcpyBatchAsync_v2") == 0)) return (void *)cuMemcpyBatchAsync_v2;
+    if (strcmp(sym, "cuMemHostAlloc") == 0) return (void *)cuMemHostAlloc;
+    if (strcmp(sym, "cuMemFreeHost") == 0) return (void *)cuMemFreeHost;
     if ((strcmp(sym, "cuMemAlloc") == 0 || strcmp(sym, "cuMemAlloc_v2") == 0)) return (void *)cuMemAlloc_v2;
     if ((strcmp(sym, "cuMemFree") == 0 || strcmp(sym, "cuMemFree_v2") == 0)) return (void *)cuMemFree_v2;
     if ((strcmp(sym, "cuMemGetInfo") == 0 || strcmp(sym, "cuMemGetInfo_v2") == 0)) return (void *)cuMemGetInfo_v2;
