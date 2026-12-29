@@ -514,3 +514,95 @@ def test_occupancy_cudnn_sdpa_workspace_and_nvidia_smi_shim(tmp_path: Path) -> N
     assert res.returncode == 0, f"STDERR={res.stderr}"
     lines = [ln.strip() for ln in res.stdout.strip().splitlines() if ln.strip()]
     assert lines == ["97871, NVIDIA H20", "97871, NVIDIA H20"]
+
+
+def test_cooperative_launch_and_driver_swap_apis(tmp_path: Path) -> None:
+    so = build_cuda_interposer(out_dir=tmp_path)
+    lib = ctypes.CDLL(str(so))
+    reset_cuda_interposer_stats(so)
+
+    class Dim3(ctypes.Structure):
+        _fields_ = [("x", ctypes.c_uint), ("y", ctypes.c_uint), ("z", ctypes.c_uint)]
+
+    class Memcpy2D(ctypes.Structure):
+        _fields_ = [
+            ("srcXInBytes", ctypes.c_size_t),
+            ("srcY", ctypes.c_size_t),
+            ("srcMemoryType", ctypes.c_uint),
+            ("srcHost", ctypes.c_void_p),
+            ("srcDevice", ctypes.c_uint64),
+            ("srcArray", ctypes.c_void_p),
+            ("srcPitch", ctypes.c_size_t),
+            ("dstXInBytes", ctypes.c_size_t),
+            ("dstY", ctypes.c_size_t),
+            ("dstMemoryType", ctypes.c_uint),
+            ("dstHost", ctypes.c_void_p),
+            ("dstDevice", ctypes.c_uint64),
+            ("dstArray", ctypes.c_void_p),
+            ("dstPitch", ctypes.c_size_t),
+            ("WidthInBytes", ctypes.c_size_t),
+            ("Height", ctypes.c_size_t),
+        ]
+
+    # 1. Runtime cooperative kernel launch increments launch accounting
+    assert lib.cudaLaunchCooperativeKernel(None, Dim3(2, 1, 1), Dim3(32, 1, 1), None, ctypes.c_size_t(0), None) == 0
+    assert get_cuda_interposer_stats(so).kernel_launches == 1
+
+    # 2. Driver stream, context stack, and pinned host memory helpers
+    stream = ctypes.c_void_p()
+    ctx = ctypes.c_void_p()
+    host_buf = ctypes.c_void_p()
+    assert lib.cuInit(0) == 0
+    assert lib.cuStreamCreate(ctypes.byref(stream), ctypes.c_uint(0)) == 0
+    assert stream.value
+    assert lib.cuStreamDestroy_v2(stream) == 0
+    assert lib.cuCtxGetCurrent(ctypes.byref(ctx)) == 0
+    assert lib.cuCtxPushCurrent_v2(ctx) == 0
+    popped = ctypes.c_void_p()
+    assert lib.cuCtxPopCurrent_v2(ctypes.byref(popped)) == 0
+    assert lib.cuMemHostAlloc(ctypes.byref(host_buf), ctypes.c_size_t(256), ctypes.c_uint(0)) == 0
+    assert host_buf.value
+    assert lib.cuMemFreeHost(host_buf) == 0
+
+    # 3. cuMemcpyAsync / cuMemcpyHtoDAsync_v2 round-trip and null-pointer check
+    dev_a = ctypes.c_uint64(0)
+    dev_b = ctypes.c_uint64(0)
+    assert lib.cuMemAlloc_v2(ctypes.byref(dev_a), ctypes.c_size_t(64)) == 0
+    assert lib.cuMemAlloc_v2(ctypes.byref(dev_b), ctypes.c_size_t(64)) == 0
+    src = (ctypes.c_uint8 * 16)(*range(1, 17))
+    dst = (ctypes.c_uint8 * 16)()
+    assert lib.cuMemcpyHtoDAsync_v2(dev_a, src, ctypes.c_size_t(16), None) == 0
+    assert lib.cuMemcpyAsync(dev_b, dev_a, ctypes.c_size_t(16), None) == 0
+    assert lib.cuMemcpyAsync(ctypes.c_uint64(ctypes.addressof(dst)), dev_b, ctypes.c_size_t(16), None) == 0
+    assert list(dst) == list(range(1, 17))
+    assert lib.cuMemcpyAsync(ctypes.c_uint64(0), dev_a, ctypes.c_size_t(16), None) == 1
+
+    # 4. cuMemcpy2DAsync_v2 strided copy (2 rows of 4 bytes with pitch 8)
+    src_2d = (ctypes.c_uint8 * 16)(10, 11, 12, 13, 0, 0, 0, 0, 20, 21, 22, 23, 0, 0, 0, 0)
+    dst_2d = (ctypes.c_uint8 * 16)()
+    desc = Memcpy2D(
+        srcXInBytes=0, srcY=0, srcMemoryType=1, srcHost=ctypes.addressof(src_2d), srcDevice=0, srcArray=None, srcPitch=8,
+        dstXInBytes=0, dstY=0, dstMemoryType=1, dstHost=ctypes.addressof(dst_2d), dstDevice=0, dstArray=None, dstPitch=8,
+        WidthInBytes=4, Height=2,
+    )
+    assert lib.cuMemcpy2DAsync_v2(ctypes.byref(desc), None) == 0
+    assert list(dst_2d[0:4]) == [10, 11, 12, 13]
+    assert list(dst_2d[8:12]) == [20, 21, 22, 23]
+
+    # 5. cuMemcpyBatchAsync_v2 multi-segment copy
+    out_batch_a = (ctypes.c_uint8 * 8)()
+    out_batch_b = (ctypes.c_uint8 * 8)()
+    dsts = (ctypes.c_uint64 * 2)(ctypes.addressof(out_batch_a), ctypes.addressof(out_batch_b))
+    srcs = (ctypes.c_uint64 * 2)(dev_a.value, dev_a.value + 8)
+    sizes = (ctypes.c_size_t * 2)(8, 8)
+    assert lib.cuMemcpyBatchAsync_v2(dsts, srcs, sizes, ctypes.c_size_t(2), None, None, ctypes.c_size_t(0), None) == 0
+    assert list(out_batch_a) == list(range(1, 9))
+    assert list(out_batch_b) == list(range(9, 17))
+
+    # 6. Driver entry-point resolver exposes new symbols
+    pfn = ctypes.c_void_p()
+    assert lib.cuGetProcAddress(b"cuMemcpyAsync", ctypes.byref(pfn), 12000, ctypes.c_uint64(0)) == 0
+    assert pfn.value
+
+    assert lib.cuMemFree_v2(dev_a) == 0
+    assert lib.cuMemFree_v2(dev_b) == 0
