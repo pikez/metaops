@@ -3,11 +3,32 @@
 #ifndef METAOPS_CUDA_H
 #define METAOPS_CUDA_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+#define METAOPS_KERNEL_HOOK_ABI_VERSION 1u
+
+typedef struct MetaOpsKernelLaunchContext {
+    uint32_t abi_version;
+    const char *kernel_name;
+    const void *func;
+    uint32_t grid_x;
+    uint32_t grid_y;
+    uint32_t grid_z;
+    uint32_t block_x;
+    uint32_t block_y;
+    uint32_t block_z;
+    size_t shared_mem_bytes;
+    void **args;
+    void *stream;
+    int (*is_backed_ptr)(const void *ptr, size_t bytes);
+} MetaOpsKernelLaunchContext;
+
+typedef void (*metaops_kernel_launch_hook_fn)(const MetaOpsKernelLaunchContext *ctx);
 
 typedef struct MetaOpsCudaStats {
     uint64_t kernel_launches;
@@ -38,6 +59,7 @@ typedef struct MetaOpsCudaStats {
 void metaops_cuda_get_stats(MetaOpsCudaStats *out);
 void metaops_cuda_reset_stats(void);
 double metaops_cuda_get_sim_us(void);
+void metaops_cuda_set_kernel_launch_hook(metaops_kernel_launch_hook_fn fn);
 
 #ifdef __cplusplus
 }

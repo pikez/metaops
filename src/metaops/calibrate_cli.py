@@ -490,6 +490,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_run.add_argument("--ring-mib", type=int, default=16, help="Staging ring buffer size in MiB for GDS/D2H")
     p_run.add_argument("--lib-path", default=None, help="Pre-built libmetaops_cuda.so path")
+    p_run.add_argument(
+        "--kernel-hook-lib",
+        default=None,
+        help="Optional external .so exporting metaops_on_kernel_launch(const MetaOpsKernelLaunchContext *)",
+    )
     p_run.add_argument("--soname-shims", action="store_true", help="Prepend SONAME shims to LD_LIBRARY_PATH")
     p_run.add_argument("--trace", action="store_true", help="Enable METAOPS_CUDA_TRACE stderr tracing")
     p_run.add_argument("--paced", action="store_true", help="Pace wall-clock syncs to simulated GPU time")
@@ -552,6 +557,7 @@ def main(argv: list[str] | None = None) -> int:
             control_plane_cpu=not args.no_control_plane_cpu,
             api_log_path=args.api_log,
             trace_log_path=args.trace_log,
+            kernel_hook_lib=args.kernel_hook_lib,
             prepend_soname_shims=args.soname_shims,
         )
         return int(res.returncode)

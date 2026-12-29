@@ -480,6 +480,7 @@ def cuda_interposer_env(
     control_plane_cpu: bool = True,
     api_log_path: str | Path | None = None,
     trace_log_path: str | Path | None = None,
+    kernel_hook_lib: str | Path | None = None,
     base_env: Mapping[str, str] | None = None,
     prepend_soname_shims: bool = False,
 ) -> dict[str, str]:
@@ -524,6 +525,8 @@ def cuda_interposer_env(
         env["METAOPS_CUDA_API_LOG"] = str(api_log_path)
     if trace_log_path is not None:
         env["METAOPS_CUDA_TRACE_LOG"] = str(trace_log_path)
+    if kernel_hook_lib is not None:
+        env["METAOPS_CUDA_KERNEL_HOOK_LIB"] = str(Path(kernel_hook_lib).resolve())
     if control_plane_cpu:
         env["METAOPS_CUDA_CONTROL_PLANE_CPU"] = "1"
         hook_dir = Path(__file__).resolve().parent / "_blackbox_hook"
@@ -546,6 +549,7 @@ def run_with_cuda_interposer(
     control_plane_cpu: bool = True,
     api_log_path: str | Path | None = None,
     trace_log_path: str | Path | None = None,
+    kernel_hook_lib: str | Path | None = None,
     prepend_soname_shims: bool = False,
     extra_env: Mapping[str, str] | None = None,
     cwd: str | Path | None = None,
@@ -567,6 +571,7 @@ def run_with_cuda_interposer(
         control_plane_cpu=control_plane_cpu,
         api_log_path=api_log_path,
         trace_log_path=trace_log_path,
+        kernel_hook_lib=kernel_hook_lib,
         base_env=base,
         prepend_soname_shims=prepend_soname_shims,
     )

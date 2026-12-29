@@ -1330,15 +1330,103 @@ static double estimate_kernel_launch_us(const char *kname, dim3 g, dim3 b, size_
     return launch_us + (threads * 4.0) / (bw_bytes_per_us * 0.65);
 }
 
+static void *metaops_dlopen_impl(const char *filename, int flags);
+
+static metaops_kernel_launch_hook_fn g_kernel_launch_hook = NULL;
+static int g_kernel_hook_env_state = 0; /* 0=unloaded, 1=loaded, -1=absent */
+static __thread int t_in_kernel_hook = 0;
+
+static int metaops_kernel_hook_is_backed_ptr(const void *ptr, size_t bytes) {
+    if (!ptr || bytes == 0) return 0;
+    pthread_mutex_lock(&g_state_mu);
+    VAlloc *a = find_alloc_containing_locked(ptr);
+    int ok = 0;
+    if (a && !a->is_large && a->has_real_data) {
+        uintptr_t base = (uintptr_t)a->ptr;
+        uintptr_t addr = (uintptr_t)ptr;
+        if (addr >= base && (size_t)(addr - base) <= a->size && bytes <= a->size - (size_t)(addr - base)) {
+            ok = 1;
+        }
+    }
+    pthread_mutex_unlock(&g_state_mu);
+    return ok;
+}
+
+void metaops_cuda_set_kernel_launch_hook(metaops_kernel_launch_hook_fn fn) {
+    __atomic_store_n(&g_kernel_launch_hook, fn, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_kernel_hook_env_state, fn ? 1 : -1, __ATOMIC_RELEASE);
+}
+
+static metaops_kernel_launch_hook_fn resolve_kernel_launch_hook(void) {
+    metaops_kernel_launch_hook_fn fn = __atomic_load_n(&g_kernel_launch_hook, __ATOMIC_ACQUIRE);
+    if (fn) return fn;
+    int state = __atomic_load_n(&g_kernel_hook_env_state, __ATOMIC_ACQUIRE);
+    if (state != 0) return NULL;
+
+    const char *path = getenv("METAOPS_CUDA_KERNEL_HOOK_LIB");
+    if (!path || path[0] == '\0') {
+        __atomic_store_n(&g_kernel_hook_env_state, -1, __ATOMIC_RELEASE);
+        return NULL;
+    }
+
+    t_in_kernel_hook = 1;
+    void *handle = metaops_dlopen_impl(path, RTLD_NOW | RTLD_LOCAL);
+    if (!handle) {
+        fprintf(stderr, "[metaops_cuda] failed to load METAOPS_CUDA_KERNEL_HOOK_LIB=%s: %s\n",
+                path, dlerror());
+        __atomic_store_n(&g_kernel_hook_env_state, -1, __ATOMIC_RELEASE);
+        t_in_kernel_hook = 0;
+        return NULL;
+    }
+    void *sym = dlsym(handle, "metaops_on_kernel_launch");
+    if (!sym) {
+        fprintf(stderr, "[metaops_cuda] METAOPS_CUDA_KERNEL_HOOK_LIB=%s missing symbol metaops_on_kernel_launch\n",
+                path);
+        __atomic_store_n(&g_kernel_hook_env_state, -1, __ATOMIC_RELEASE);
+        t_in_kernel_hook = 0;
+        return NULL;
+    }
+    fn = (metaops_kernel_launch_hook_fn)sym;
+    __atomic_store_n(&g_kernel_launch_hook, fn, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_kernel_hook_env_state, 1, __ATOMIC_RELEASE);
+    t_in_kernel_hook = 0;
+    return fn;
+}
+
+static void maybe_invoke_kernel_launch_hook(
+    const char *kname, const void *func, dim3 gridDim, dim3 blockDim,
+    size_t sharedMem, void **args, void *stream) {
+    if (t_in_kernel_hook) return;
+    metaops_kernel_launch_hook_fn fn = resolve_kernel_launch_hook();
+    if (!fn) return;
+    MetaOpsKernelLaunchContext ctx;
+    ctx.abi_version = METAOPS_KERNEL_HOOK_ABI_VERSION;
+    ctx.kernel_name = kname ? kname : "";
+    ctx.func = func;
+    ctx.grid_x = gridDim.x;
+    ctx.grid_y = gridDim.y;
+    ctx.grid_z = gridDim.z;
+    ctx.block_x = blockDim.x;
+    ctx.block_y = blockDim.y;
+    ctx.block_z = blockDim.z;
+    ctx.shared_mem_bytes = sharedMem;
+    ctx.args = args;
+    ctx.stream = stream;
+    ctx.is_backed_ptr = metaops_kernel_hook_is_backed_ptr;
+    t_in_kernel_hook = 1;
+    fn(&ctx);
+    t_in_kernel_hook = 0;
+}
+
 METAOPS_API(cudaError_t, cudaLaunchKernel, 2,
     (const void *func, dim3 gridDim, dim3 blockDim, void **args, size_t sharedMem, cudaStream_t stream), (func, gridDim, blockDim, args, sharedMem, stream)) {
     record_api_call("cudaLaunchKernel");
-    (void)stream;
     ensure_init();
     pthread_mutex_lock(&g_state_mu);
     const char *kname_buf = lookup_kernel_name_locked(func);
     pthread_mutex_unlock(&g_state_mu);
     emulate_control_kernel(kname_buf, args);
+    maybe_invoke_kernel_launch_hook(kname_buf, func, gridDim, blockDim, sharedMem, args, stream);
     double est_us = estimate_kernel_launch_us(kname_buf, gridDim, blockDim, sharedMem, args);
     if (g_trace) {
         fprintf(stderr, "[metaops_cuda] cudaLaunchKernel name=%s grid=(%u,%u,%u) block=(%u,%u,%u) smem=%zu -> %.2f us\n",
@@ -1366,6 +1454,7 @@ METAOPS_API(cudaError_t, cudaLaunchKernelExC, 2,
     const char *kname_buf = lookup_kernel_name_locked(func);
     pthread_mutex_unlock(&g_state_mu);
     emulate_control_kernel(kname_buf, args);
+    maybe_invoke_kernel_launch_hook(kname_buf, func, g, b, smem, args, NULL);
     double est_us = estimate_kernel_launch_us(kname_buf, g, b, smem, args);
     if (g_trace) {
         fprintf(stderr, "[metaops_cuda] cudaLaunchKernelExC name=%s grid=(%u,%u,%u) block=(%u,%u,%u) smem=%zu -> %.2f us\n",
