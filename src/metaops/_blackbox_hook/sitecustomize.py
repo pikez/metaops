@@ -9,9 +9,15 @@ def _maybe_enable() -> None:
     if os.environ.get("METAOPS_CUDA_CONTROL_PLANE_CPU", "0") != "1":
         return
     try:
-        from metaops.cuda_interposer import is_cuda_interposer_active
+        from metaops.cuda_interposer import is_aten_interposer_active, is_cuda_interposer_active
 
         if not is_cuda_interposer_active():
+            return
+        # Ensure torch is imported so libtorch_cuda registers CUDA ops before
+        # probing whether the C++ c10::Dispatcher control-plane shim is active.
+        import torch  # noqa: F401
+
+        if is_aten_interposer_active():
             return
         from metaops.control_plane import install_control_plane_fallback
 

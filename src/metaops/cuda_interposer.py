@@ -404,6 +404,143 @@ def build_cuda_interposer(
     return so_path
 
 
+def _aten_build_inputs(csrc: Path, compiler: str, torch_dir: Path) -> dict[str, Any]:
+    files = [csrc / "metaops_aten_control.cpp", Path(__file__)]
+    binary = shutil.which(compiler)
+    if binary:
+        files.append(Path(binary))
+    for marker in ("include/ATen/core/dispatch/Dispatcher.h", "lib/libtorch_cpu.so"):
+        candidate = torch_dir / marker
+        if candidate.is_file():
+            files.append(candidate)
+    revisions = {}
+    for path in files:
+        if path.is_file():
+            stat = path.stat()
+            revisions[str(path)] = [stat.st_mtime_ns, stat.st_size]
+    return {
+        "compiler": compiler,
+        "torch_dir": str(torch_dir),
+        "revisions": revisions,
+    }
+
+
+def build_aten_interposer(
+    out_dir: str | Path | None = None,
+    *,
+    force: bool = False,
+    cxx: str | None = None,
+    torch_dir: str | Path | None = None,
+) -> Path:
+    """Compile the Linux C++ c10::Dispatcher ATen control-plane interposer."""
+    if not sys.platform.startswith("linux"):
+        raise RuntimeError(f"libmetaops_aten.so targets Linux ELF LD_PRELOAD, not {sys.platform!r}.")
+
+    csrc = find_csrc_dir()
+    src_cpp = csrc / "metaops_aten_control.cpp"
+    if not src_cpp.is_file():
+        raise FileNotFoundError(f"ATen interposer source not found: {src_cpp}")
+
+    if torch_dir is None:
+        import torch
+
+        resolved_torch = Path(torch.__file__).resolve().parent
+    else:
+        resolved_torch = Path(torch_dir).resolve()
+
+    inc_dir = resolved_torch / "include"
+    lib_dir = resolved_torch / "lib"
+    if not (inc_dir / "ATen/core/dispatch/Dispatcher.h").is_file():
+        raise FileNotFoundError(f"PyTorch C++ headers not found under {inc_dir}")
+    if not (lib_dir / "libtorch_cpu.so").is_file():
+        raise FileNotFoundError(f"libtorch_cpu.so not found under {lib_dir}")
+
+    target = Path(out_dir) if out_dir is not None else default_shim_build_dir()
+    target.mkdir(parents=True, exist_ok=True)
+    so_path = target / "libmetaops_aten.so"
+    manifest = target / ".metaops-aten-build.json"
+    compiler = (
+        cxx or os.environ.get("CXX") or shutil.which("g++") or shutil.which("c++") or shutil.which("clang++")
+    )
+    if not compiler:
+        raise RuntimeError("No C++ compiler found to build libmetaops_aten.so")
+
+    with _build_lock(target):
+        inputs = _aten_build_inputs(csrc, compiler, resolved_torch)
+        cached: dict[str, Any] = {}
+        with suppress(FileNotFoundError, ValueError):
+            data = json.loads(manifest.read_text())
+            if isinstance(data, dict):
+                cached = data
+        if force or not so_path.is_file() or cached.get("inputs") != inputs:
+            with tempfile.TemporaryDirectory(dir=target.resolve()) as directory:
+                tmp = Path(directory)
+                cmd = [
+                    compiler,
+                    "-std=c++17",
+                    "-O2",
+                    "-shared",
+                    "-fPIC",
+                    f"-I{inc_dir}",
+                    f"-L{lib_dir}",
+                    f"-Wl,-rpath,{lib_dir}",
+                    str(src_cpp),
+                    "-ltorch_cpu",
+                    "-lc10",
+                    "-ldl",
+                    "-Wl,-soname,libmetaops_aten.so",
+                    "-o",
+                    str(tmp / so_path.name),
+                ]
+                api_inc = inc_dir / "torch/csrc/api/include"
+                if api_inc.is_dir():
+                    cmd.insert(5, f"-I{api_inc}")
+                result = subprocess.run(cmd, check=False, capture_output=True, text=True)
+                if result.returncode:
+                    raise RuntimeError(
+                        f"Failed to compile libmetaops_aten.so:\nCMD: {' '.join(cmd)}\n{result.stderr}"
+                    )
+                stamp = tmp / manifest.name
+                stamp.write_text(json.dumps({"inputs": inputs}))
+                manifest.unlink(missing_ok=True)
+                (tmp / so_path.name).replace(so_path)
+                stamp.replace(manifest)
+    return so_path
+
+
+def is_aten_interposer_active() -> bool:
+    """Return True if `libmetaops_aten.so` is loaded and has installed dispatcher hooks."""
+    try:
+        proc = ctypes.CDLL(None)
+        install_fn = getattr(proc, "metaops_aten_install", None)
+        active_fn = getattr(proc, "metaops_aten_is_active", None)
+        if active_fn is None:
+            return False
+        active_fn.argtypes = []
+        active_fn.restype = ctypes.c_int
+        if active_fn():
+            return True
+        if install_fn is not None:
+            install_fn.argtypes = []
+            install_fn.restype = ctypes.c_int
+            install_fn()
+            return bool(active_fn())
+        return False
+    except OSError:
+        return False
+
+
+def get_aten_intercept_count() -> int:
+    """Return the number of ATen control-plane calls executed on CPU by `libmetaops_aten.so`."""
+    proc = ctypes.CDLL(None)
+    fn = getattr(proc, "metaops_aten_get_intercept_count", None)
+    if fn is None:
+        return 0
+    fn.argtypes = []
+    fn.restype = ctypes.c_uint64
+    return int(fn())
+
+
 def _resolve_loaded_lib(lib_path: str | Path | None = None) -> ctypes.CDLL:
     if lib_path is not None:
         return ctypes.CDLL(str(lib_path))
@@ -471,6 +608,7 @@ def reset_cuda_interposer_stats(lib_path: str | Path | None = None) -> None:
 def cuda_interposer_env(
     *,
     lib_path: str | Path | None = None,
+    aten_lib_path: str | Path | None = None,
     gpu_profile: str = "h20",
     num_gpus: int = 8,
     small_back_limit: int = 4 * 1024 * 1024,
@@ -491,8 +629,13 @@ def cuda_interposer_env(
     )
     env = dict(os.environ if base_env is None else base_env)
 
+    preload_items = [str(so_path)]
+    if aten_lib_path is not None:
+        preload_items.append(str(Path(aten_lib_path).resolve()))
     existing_preload = env.get("LD_PRELOAD", "").strip()
-    env["LD_PRELOAD"] = f"{so_path}:{existing_preload}" if existing_preload else str(so_path)
+    if existing_preload:
+        preload_items.append(existing_preload)
+    env["LD_PRELOAD"] = ":".join(preload_items)
 
     if prepend_soname_shims:
         shims_dir = so_path.parent / "shims"
@@ -537,6 +680,7 @@ def run_with_cuda_interposer(
     cmd: Sequence[str],
     *,
     lib_path: str | Path | None = None,
+    aten_lib_path: str | Path | None = None,
     gpu_profile: str = "h20",
     num_gpus: int = 8,
     small_back_limit: int = 4 * 1024 * 1024,
@@ -558,6 +702,7 @@ def run_with_cuda_interposer(
         base.update(extra_env)
     env = cuda_interposer_env(
         lib_path=lib_path,
+        aten_lib_path=aten_lib_path,
         gpu_profile=gpu_profile,
         num_gpus=num_gpus,
         small_back_limit=small_back_limit,

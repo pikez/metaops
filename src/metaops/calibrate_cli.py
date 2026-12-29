@@ -476,6 +476,15 @@ def main(argv: list[str] | None = None) -> int:
         help="Also create SONAME symlinks (libcudart.so.12, etc.) under <out-dir>/shims/",
     )
 
+    p_build_aten = sub.add_parser(
+        "build-aten-shim",
+        help="Compile libmetaops_aten.so C++ c10::Dispatcher control-plane interposer",
+    )
+    p_build_aten.add_argument("--out-dir", default=None, help="Output directory for libmetaops_aten.so")
+    p_build_aten.add_argument("--force", action="store_true", help="Force rebuild even if up to date")
+    p_build_aten.add_argument("--cxx", default=None, help="C++ compiler binary (default: g++/c++)")
+    p_build_aten.add_argument("--torch-dir", default=None, help="Path to installed torch package root")
+
     p_run = sub.add_parser(
         "cuda-run",
         help="Run an unmodified CUDA-built command under LD_PRELOAD=libmetaops_cuda.so",
@@ -490,6 +499,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_run.add_argument("--ring-mib", type=int, default=16, help="Staging ring buffer size in MiB for GDS/D2H")
     p_run.add_argument("--lib-path", default=None, help="Pre-built libmetaops_cuda.so path")
+    p_run.add_argument("--aten-lib-path", default=None, help="Pre-built libmetaops_aten.so path")
     p_run.add_argument("--soname-shims", action="store_true", help="Prepend SONAME shims to LD_LIBRARY_PATH")
     p_run.add_argument("--trace", action="store_true", help="Enable METAOPS_CUDA_TRACE stderr tracing")
     p_run.add_argument("--paced", action="store_true", help="Pace wall-clock syncs to simulated GPU time")
@@ -532,6 +542,18 @@ def main(argv: list[str] | None = None) -> int:
         print(str(so_path))
         return 0
 
+    if args.cmd == "build-aten-shim":
+        from .cuda_interposer import build_aten_interposer
+
+        so_path = build_aten_interposer(
+            out_dir=args.out_dir,
+            force=args.force,
+            cxx=args.cxx,
+            torch_dir=args.torch_dir,
+        )
+        print(str(so_path))
+        return 0
+
     if args.cmd == "cuda-run":
         from .cuda_interposer import run_with_cuda_interposer
 
@@ -543,6 +565,7 @@ def main(argv: list[str] | None = None) -> int:
         res = run_with_cuda_interposer(
             cmd,
             lib_path=args.lib_path,
+            aten_lib_path=args.aten_lib_path,
             gpu_profile=args.gpu,
             num_gpus=args.num_gpus,
             small_back_limit=args.small_back_limit,

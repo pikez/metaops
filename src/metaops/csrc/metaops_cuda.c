@@ -330,8 +330,37 @@ static void init_interposer(void) {
     memset(&g_stats, 0, sizeof(g_stats));
 }
 
+typedef int (*metaops_aten_install_fn_t)(void);
+static int g_aten_install_state = 0; /* 0=pending, 1=installed, -1=absent */
+static metaops_aten_install_fn_t g_aten_install_fn = NULL;
+static __thread int t_in_aten_install = 0;
+
+static void maybe_install_aten_control(void) {
+    int state = __atomic_load_n(&g_aten_install_state, __ATOMIC_ACQUIRE);
+    if (state != 0 || t_in_aten_install) return;
+    t_in_aten_install = 1;
+    metaops_aten_install_fn_t fn = __atomic_load_n(&g_aten_install_fn, __ATOMIC_ACQUIRE);
+    if (!fn) {
+        void *sym = dlsym(RTLD_DEFAULT, "metaops_aten_install");
+        if (!sym) {
+            __atomic_store_n(&g_aten_install_state, -1, __ATOMIC_RELEASE);
+            t_in_aten_install = 0;
+            return;
+        }
+        fn = (metaops_aten_install_fn_t)sym;
+        __atomic_store_n(&g_aten_install_fn, fn, __ATOMIC_RELEASE);
+    }
+    if (fn() > 0) {
+        __atomic_store_n(&g_aten_install_state, 1, __ATOMIC_RELEASE);
+    }
+    t_in_aten_install = 0;
+}
+
 static inline void ensure_init(void) {
     pthread_once(&g_init_once, init_interposer);
+    if (__atomic_load_n(&g_aten_install_state, __ATOMIC_RELAXED) == 0) {
+        maybe_install_aten_control();
+    }
 }
 
 /* --------------------------------------------------------------------------
@@ -3566,7 +3595,12 @@ static void *metaops_dlopen_impl(const char *filename, int flags) {
         }
         return g_real_dlopen(g_self_so_path, RTLD_NOW | RTLD_GLOBAL);
     }
-    return g_real_dlopen(filename, flags);
+    void *handle = g_real_dlopen(filename, flags);
+    if (handle && filename &&
+        (strstr(filename, "libtorch_cuda") || strstr(filename, "_C.cpython"))) {
+        maybe_install_aten_control();
+    }
+    return handle;
 }
 
 void *metaops_dlopen_225(const char *filename, int flags) {
